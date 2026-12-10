@@ -4,6 +4,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Matrix
 import android.graphics.RectF
+import android.os.SystemClock
 import android.util.Log
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
@@ -71,7 +72,18 @@ class SubjectDetectionAnalyzer(
         // IoU threshold above which a detection is considered "the same car" as
         // the previous selection (for continuity bonus).
         private const val CONTINUITY_IOU_THRESHOLD = 0.3f
+
+        // Start an inference at most once per this many ms (about 2 fps).
+        // On a Galaxy A14 one frame takes 265-400 ms, so unthrottled the
+        // detector ran back to back and kept about one core busy the whole
+        // time the camera was open.
+        internal const val MIN_ANALYSIS_INTERVAL_MS = 500L
     }
+
+    // Frames that arrive sooner are closed straight away. At most one frame is
+    // in flight: the analyzer runs on a single-thread executor and the use
+    // case keeps only the latest frame (STRATEGY_KEEP_ONLY_LATEST).
+    private val gate = DetectionGate(MIN_ANALYSIS_INTERVAL_MS)
 
     private var detector: ObjectDetector? = null
 
@@ -108,6 +120,10 @@ class SubjectDetectionAnalyzer(
     override fun analyze(imageProxy: ImageProxy) {
         val activeDetector = detector
         if (activeDetector == null) {
+            imageProxy.close()
+            return
+        }
+        if (!gate.tryPass(SystemClock.elapsedRealtime())) {
             imageProxy.close()
             return
         }
