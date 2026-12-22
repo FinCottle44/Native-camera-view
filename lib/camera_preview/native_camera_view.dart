@@ -121,6 +121,7 @@ class _NativeCameraViewState extends State<NativeCameraView> {
   @override
   void dispose() {
     ncvLog('widget', 'NativeCameraView dispose');
+    if (Platform.isIOS) _controller?.releaseNativeSession();
     _controller?.dispose();
     super.dispose();
   }

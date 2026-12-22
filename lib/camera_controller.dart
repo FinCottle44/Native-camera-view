@@ -432,6 +432,17 @@ class CameraController {
     }
   }
 
+  /// iOS only: stops the native capture session straight away. iOS platform
+  /// views get no dispose callback, so otherwise the session runs until the
+  /// native view happens to deallocate. Call before [dispose].
+  Future<void> releaseNativeSession() async {
+    try {
+      await _channel.invokeMethod('dispose');
+    } catch (e) {
+      ncvLog('controller', 'releaseNativeSession failed: $e');
+    }
+  }
+
   void dispose() {
     ncvLog('controller', 'dispose');
     _readyWatchdog?.cancel();

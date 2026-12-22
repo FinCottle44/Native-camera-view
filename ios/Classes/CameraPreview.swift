@@ -195,6 +195,29 @@ enum CameraSetupError: Error, LocalizedError {
     }
 }
 
+/// FlutterEventChannel.setStreamHandler keeps its handler alive from a block
+/// the binary messenger owns until the handler is replaced. With the platform
+/// view as its own handler that is a retain cycle: deinit (the only place the
+/// session was stopped, and the place that clears the handler) never ran, so
+/// every view's AVCaptureSession outlived its Dart widget. This proxy holds the
+/// view weakly instead.
+private final class WeakStreamHandler: NSObject, FlutterStreamHandler {
+    weak var target: FlutterStreamHandler?
+
+    init(_ target: FlutterStreamHandler) {
+        self.target = target
+        super.init()
+    }
+
+    func onListen(withArguments arguments: Any?, eventSink events: @escaping FlutterEventSink) -> FlutterError? {
+        return target?.onListen(withArguments: arguments, eventSink: events)
+    }
+
+    func onCancel(withArguments arguments: Any?) -> FlutterError? {
+        return target?.onCancel(withArguments: arguments)
+    }
+}
+
 class CameraPlatformView: NSObject, FlutterPlatformView,
     AVCapturePhotoCaptureDelegate, AVCaptureVideoDataOutputSampleBufferDelegate,
     FlutterStreamHandler
@@ -325,7 +348,7 @@ class CameraPlatformView: NSObject, FlutterPlatformView,
         )
         super.init()
 
-        self.detectionEventChannel?.setStreamHandler(self)
+        self.detectionEventChannel?.setStreamHandler(WeakStreamHandler(self))
 
         print("[CameraPlatformView-\(viewId)] INIT with lens: \(self.currentCameraPosition == .front ? "FRONT":"BACK"). Frame: \(frame), Thread: \(Thread.current)")
 
@@ -661,6 +684,8 @@ class CameraPlatformView: NSObject, FlutterPlatformView,
             getMaxZoomNative(result: result)
         case "getMinZoom":
             getMinZoomNative(result: result)
+        case "dispose":
+            releaseSessionNative(result: result)
         case "setDetectionEnabled":
             let enabled = (call.arguments as? Bool) ?? false
             self.detectionEnabled = enabled
@@ -1005,6 +1030,24 @@ class CameraPlatformView: NSObject, FlutterPlatformView,
         }
     }
     
+    /// Dart disposed its widget. Stop the session and frame delivery now
+    /// rather than waiting for deinit; deinit still removes the I/O.
+    /// isCameraPausedManually also stops an interruption ending from
+    /// restarting it.
+    private func releaseSessionNative(result: @escaping FlutterResult) {
+        diag("method", "dispose — stopping session")
+        isCameraPausedManually = true
+        detectionEnabled = false
+        detectionEventSink = nil
+        self.sessionQueue.async { [weak self] in
+            if let strongSelf = self, let session = strongSelf.captureSession {
+                if session.isRunning { session.stopRunning() }
+                strongSelf.videoDataOutput?.setSampleBufferDelegate(nil, queue: nil)
+            }
+            DispatchQueue.main.async { result(nil) }
+        }
+    }
+
     private func stopSessionForPauseInternal() {
         guard !isDeinitializing else { return }
         if let session = self.captureSession, session.isRunning {
