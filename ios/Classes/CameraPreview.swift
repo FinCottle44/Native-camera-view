@@ -43,6 +43,32 @@ class CameraHostView: UIView {
         return l
     }()
 
+    // --- Tap to focus ---
+    // The view owns its tap recogniser and is also its target, so the target
+    // can never outlive the recogniser. The platform view hears about taps
+    // through this closure, which it sets with a weak capture.
+    var onFocusTap: ((CGPoint) -> Void)?
+    private lazy var focusTapRecognizer: UITapGestureRecognizer = {
+        let r = UITapGestureRecognizer(target: self, action: #selector(handleFocusTap(_:)))
+        r.cancelsTouchesInView = false
+        return r
+    }()
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        addGestureRecognizer(focusTapRecognizer)
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        addGestureRecognizer(focusTapRecognizer)
+    }
+
+    @objc private func handleFocusTap(_ r: UITapGestureRecognizer) {
+        guard r.state == .ended else { return }
+        onFocusTap?(r.location(in: self))
+    }
+
     override func layoutSubviews() {
         super.layoutSubviews()
         previewLayer?.frame = self.bounds
@@ -349,6 +375,9 @@ class CameraPlatformView: NSObject, FlutterPlatformView,
         super.init()
 
         self.detectionEventChannel?.setStreamHandler(WeakStreamHandler(self))
+        self._hostView.onFocusTap = { [weak self] point in
+            self?.focusAndExpose(atLayerPoint: point)
+        }
 
         print("[CameraPlatformView-\(viewId)] INIT with lens: \(self.currentCameraPosition == .front ? "FRONT":"BACK"). Frame: \(frame), Thread: \(Thread.current)")
 
@@ -430,6 +459,101 @@ class CameraPlatformView: NSObject, FlutterPlatformView,
 
     @objc private func sessionDidStopRunning(_ n: Notification) {
         diag("session", "didStopRunning (preview goes blank while stopped)")
+    }
+
+    // MARK: - Tap to focus / exposure
+
+    /// Called on the main thread with a tap point in the host view's (and so
+    /// the preview layer's) coordinates. Converts it to the device's 0...1
+    /// space, which accounts for aspect-fill cropping, rotation and mirroring,
+    /// then focuses and exposes there once. Subject-area monitoring hands the
+    /// camera back to continuous AF/AE when the scene changes.
+    private func focusAndExpose(atLayerPoint layerPoint: CGPoint) {
+        guard !isDeinitializing else { return }
+        guard let previewLayer = _hostView.previewLayer else {
+            diag("focus", "tap at \(layerPoint) ignored: no preview layer")
+            return
+        }
+        if isCameraPausedManually {
+            diag("focus", "tap at \(layerPoint) ignored: camera paused")
+            return
+        }
+        let devicePoint = previewLayer.captureDevicePointConverted(fromLayerPoint: layerPoint)
+        diag("focus", String(format: "tap layer=(%.0f,%.0f) bounds=%@ -> device=(%.3f,%.3f)",
+                             layerPoint.x, layerPoint.y,
+                             NSCoder.string(for: previewLayer.bounds),
+                             devicePoint.x, devicePoint.y))
+
+        sessionQueue.async { [weak self] in
+            guard let self = self, !self.isDeinitializing,
+                  let device = self.currentCameraInput?.device else { return }
+            self.applyFocusAndExposure(device: device,
+                                       focusMode: .autoFocus,
+                                       exposureMode: .autoExpose,
+                                       at: devicePoint,
+                                       monitorSubjectAreaChange: true,
+                                       reason: "tap")
+            // Report where focus ended up once the lens has had time to move.
+            DispatchQueue.global().asyncAfter(deadline: .now() + 1.0) { [weak self] in
+                self?.sessionQueue.async { [weak self] in
+                    guard let self = self, !self.isDeinitializing,
+                          self.currentCameraInput?.device === device else { return }
+                    self.diag("focus", String(format: "result after 1s: adjustingFocus=%@ adjustingExposure=%@ focusMode=%d exposureMode=%d lensPosition=%.3f",
+                                              device.isAdjustingFocus ? "true" : "false",
+                                              device.isAdjustingExposure ? "true" : "false",
+                                              device.focusMode.rawValue,
+                                              device.exposureMode.rawValue,
+                                              device.lensPosition))
+                }
+            }
+        }
+    }
+
+    /// Must run on sessionQueue.
+    private func applyFocusAndExposure(device: AVCaptureDevice,
+                                       focusMode: AVCaptureDevice.FocusMode,
+                                       exposureMode: AVCaptureDevice.ExposureMode,
+                                       at devicePoint: CGPoint,
+                                       monitorSubjectAreaChange: Bool,
+                                       reason: String) {
+        do {
+            try device.lockForConfiguration()
+            var applied: [String] = []
+            if device.isFocusPointOfInterestSupported && device.isFocusModeSupported(focusMode) {
+                device.focusPointOfInterest = devicePoint
+                device.focusMode = focusMode
+                applied.append("focus")
+            }
+            if device.isExposurePointOfInterestSupported && device.isExposureModeSupported(exposureMode) {
+                device.exposurePointOfInterest = devicePoint
+                device.exposureMode = exposureMode
+                applied.append("exposure")
+            }
+            device.isSubjectAreaChangeMonitoringEnabled = monitorSubjectAreaChange
+            device.unlockForConfiguration()
+            diag("focus", String(format: "%@: applied [%@] at (%.3f,%.3f), monitorSubjectArea=%@",
+                                 reason, applied.joined(separator: ","),
+                                 devicePoint.x, devicePoint.y,
+                                 monitorSubjectAreaChange ? "true" : "false"))
+        } catch {
+            diag("focus", "\(reason): lockForConfiguration FAILED: \(error.localizedDescription)")
+        }
+    }
+
+    /// The scene changed after a tap-to-focus: go back to continuous AF/AE at
+    /// the centre, as the camera was before the tap.
+    @objc private func subjectAreaDidChange(_ n: Notification) {
+        sessionQueue.async { [weak self] in
+            guard let self = self, !self.isDeinitializing,
+                  let device = self.currentCameraInput?.device,
+                  (n.object as? AVCaptureDevice) === device else { return }
+            self.applyFocusAndExposure(device: device,
+                                       focusMode: .continuousAutoFocus,
+                                       exposureMode: .continuousAutoExposure,
+                                       at: CGPoint(x: 0.5, y: 0.5),
+                                       monitorSubjectAreaChange: false,
+                                       reason: "subject area changed, back to continuous")
+        }
     }
 
     private func checkCameraPermissionsAndSetup() {
@@ -536,6 +660,13 @@ class CameraPlatformView: NSObject, FlutterPlatformView,
                 let input = try AVCaptureDeviceInput(device: captureDevice)
                 if newSession.canAddInput(input) { newSession.addInput(input); strongSelf.currentCameraInput = input }
                 else { throw CameraSetupError.couldNotAddInput }
+                // Tap-to-focus turns subject-area monitoring on; this hands
+                // the camera back to continuous AF/AE when the scene changes.
+                // registerSessionObservers above already dropped any observer
+                // for a previous device.
+                NotificationCenter.default.addObserver(
+                    strongSelf, selector: #selector(strongSelf.subjectAreaDidChange(_:)),
+                    name: .AVCaptureDeviceSubjectAreaDidChange, object: captureDevice)
 
                 let newPhotoOutput = AVCapturePhotoOutput()
                 if newSession.canAddOutput(newPhotoOutput) {
@@ -1039,6 +1170,7 @@ class CameraPlatformView: NSObject, FlutterPlatformView,
         isCameraPausedManually = true
         detectionEnabled = false
         detectionEventSink = nil
+        NotificationCenter.default.removeObserver(self, name: .AVCaptureDeviceSubjectAreaDidChange, object: nil)
         self.sessionQueue.async { [weak self] in
             if let strongSelf = self, let session = strongSelf.captureSession {
                 if session.isRunning { session.stopRunning() }
@@ -1601,6 +1733,7 @@ class CameraPlatformView: NSObject, FlutterPlatformView,
     }
     deinit {
         isDeinitializing = true
+        // Also drops the AVCaptureDeviceSubjectAreaDidChange observer.
         NotificationCenter.default.removeObserver(self)
         diag("deinit", "tearing down view")
         let currentViewId = self.viewId
