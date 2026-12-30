@@ -30,6 +30,7 @@ The plugin uses `AndroidView` (Android) and `UiKitView` (iOS) to embed the nativ
 * **Focus Management**:
     * Supports continuous auto-focus on both platforms.
     * **Android (beta)**: Includes tap-to-focus interaction.
+    * **iOS**: Tap to focus and expose at a point, with a native focus square. Returns to continuous auto-focus/exposure when the scene changes. Flutter widgets stacked above the view must let the tap through (e.g. `IgnorePointer`, or a translucent detector with no hit-testable child).
 * **Clear Cached Images (Beta)**: Provides a utility to delete all photos captured by this plugin from the cache directory.
 
 ![img_1.png](img_1.png)
