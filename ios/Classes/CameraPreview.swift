@@ -54,19 +54,6 @@ class CameraHostView: UIView {
         return r
     }()
 
-    // Square drawn at the tap point, then faded out.
-    private lazy var focusIndicatorLayer: CAShapeLayer = {
-        let l = CAShapeLayer()
-        l.fillColor = UIColor.clear.cgColor
-        l.strokeColor = UIColor.systemYellow.cgColor
-        l.lineWidth = 2
-        l.opacity = 0
-        let side: CGFloat = 72
-        l.bounds = CGRect(x: 0, y: 0, width: side, height: side)
-        l.path = UIBezierPath(rect: l.bounds).cgPath
-        return l
-    }()
-
     override init(frame: CGRect) {
         super.init(frame: frame)
         addGestureRecognizer(focusTapRecognizer)
@@ -80,35 +67,6 @@ class CameraHostView: UIView {
     @objc private func handleFocusTap(_ r: UITapGestureRecognizer) {
         guard r.state == .ended else { return }
         onFocusTap?(r.location(in: self))
-    }
-
-    /// Shows the focus square at [point] (this view's coordinates): it pops
-    /// in slightly larger, settles, then fades out over about a second.
-    /// Must be called on the main thread.
-    func showFocusIndicator(at point: CGPoint) {
-        if focusIndicatorLayer.superlayer == nil {
-            layer.addSublayer(focusIndicatorLayer)
-        }
-        focusIndicatorLayer.removeAllAnimations()
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        focusIndicatorLayer.position = point
-        focusIndicatorLayer.opacity = 0
-        CATransaction.commit()
-
-        let scale = CABasicAnimation(keyPath: "transform.scale")
-        scale.fromValue = 1.4
-        scale.toValue = 1.0
-        scale.duration = 0.2
-        scale.timingFunction = CAMediaTimingFunction(name: .easeOut)
-
-        let fade = CAKeyframeAnimation(keyPath: "opacity")
-        fade.values = [1.0, 1.0, 0.0]
-        fade.keyTimes = [0.0, 0.6, 1.0]
-        fade.duration = 1.0
-
-        focusIndicatorLayer.add(scale, forKey: "focusScale")
-        focusIndicatorLayer.add(fade, forKey: "focusFade")
     }
 
     override func layoutSubviews() {
@@ -525,7 +483,6 @@ class CameraPlatformView: NSObject, FlutterPlatformView,
                              layerPoint.x, layerPoint.y,
                              NSCoder.string(for: previewLayer.bounds),
                              devicePoint.x, devicePoint.y))
-        _hostView.showFocusIndicator(at: layerPoint)
 
         sessionQueue.async { [weak self] in
             guard let self = self, !self.isDeinitializing,
